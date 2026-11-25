@@ -114,6 +114,15 @@ describe("admin static route protection", () => {
 })
 
 
+type SqlQuery = { query: string; params: string[] }
+
+function respondToReviewQueries(
+  request: SqlQuery | { queries: SqlQuery[] },
+  run: (query: SqlQuery) => object,
+) {
+  return HttpResponse.json("queries" in request ? { results: request.queries.map(run) } : run(request))
+}
+
 it("runs one lookup and one delete tool per title in a single admin chat turn", async () => {
   const saved = new Map([
     ["moneyball", ["1"]],
@@ -124,20 +133,21 @@ it("runs one lookup and one delete tool per title in a single admin chat turn", 
   const fields = ["id", "title", "year", "watched_on", "letterboxd_url"]
     .map((name) => ({ name, dataTypeID: 25 }))
 
+  const batchedLookups: number[] = []
   server.use(http.post(databaseEndpoint, async ({ request }) => {
-    const { query, params } = await request.json() as { query: string; params: string[] }
-    if (query.includes("DELETE FROM reviews")) {
-      deleted.push(params[0])
-      return HttpResponse.json({ fields: fields.slice(0, 1), rows: [[params[0]]] })
-    }
-    if (query.includes("SELECT DISTINCT title")) {
-      return HttpResponse.json({ fields: [fields[1]], rows: [...saved.keys()].map((title) => [title]) })
-    }
-    const keys = params[0]
-    const entry = [...saved].find(([key]) => keys.includes(`"${key}"`))
-    return HttpResponse.json({
-      fields,
-      rows: entry?.[1].map((id, index) => [id, entry[0], null, `2026-08-0${index + 1}`, null]) ?? [],
+    const body = await request.json() as SqlQuery | { queries: SqlQuery[] }
+    if ("queries" in body) batchedLookups.push(body.queries.length)
+    return respondToReviewQueries(body, ({ query, params }) => {
+      if (query.includes("DELETE FROM reviews")) {
+        deleted.push(params[0])
+        return { fields: fields.slice(0, 1), rows: [[params[0]]] }
+      }
+      if (query.includes("SELECT DISTINCT title")) {
+        return { fields: [fields[1]], rows: [...saved.keys()].map((title) => [title]) }
+      }
+      const keys = params[0]
+      const entry = [...saved].find(([key]) => keys.includes(`"${key}"`))
+      return { fields, rows: entry?.[1].map((id, index) => [id, entry[0], null, `2026-08-0${index + 1}`, null]) ?? [] }
     })
   }))
 
@@ -162,6 +172,7 @@ it("runs one lookup and one delete tool per title in a single admin chat turn", 
   expect(chunks.filter((chunk) => chunk.type === "tool-output-available").slice(1).map((chunk) => chunk.output.status))
     .toEqual(["deleted", "deleted", "ambiguous", "absent"])
   expect(deleted).toEqual(["1", "2"])
+  expect(batchedLookups).toEqual([4])
 })
 
 
@@ -179,17 +190,16 @@ describe("saved review matching in chat", () => {
   async function chatTurns(turns: string[]) {
     const deleted: string[] = []
     server.use(http.post(databaseEndpoint, async ({ request }) => {
-      const { query, params } = await request.json() as { query: string; params: string[] }
-      if (query.includes("DELETE FROM reviews")) {
-        deleted.push(params[0])
-        return HttpResponse.json({ fields: fields.slice(0, 1), rows: [[params[0]]] })
-      }
-      if (query.includes("SELECT DISTINCT title")) {
-        return HttpResponse.json({ fields: [fields[1]], rows: rows.map((row) => [row[1]]) })
-      }
-      return HttpResponse.json({
-        fields,
-        rows: rows.filter((_, index) => params[0].includes(`"${keys[index]}"`)),
+      const body = await request.json() as SqlQuery | { queries: SqlQuery[] }
+      return respondToReviewQueries(body, ({ query, params }) => {
+        if (query.includes("DELETE FROM reviews")) {
+          deleted.push(params[0])
+          return { fields: fields.slice(0, 1), rows: [[params[0]]] }
+        }
+        if (query.includes("SELECT DISTINCT title")) {
+          return { fields: [fields[1]], rows: rows.map((row) => [row[1]]) }
+        }
+        return { fields, rows: rows.filter((_, index) => params[0].includes(`"${keys[index]}"`)) }
       })
     }))
     const session = await makeSessionCookie(env.ADMIN_SESSION_SECRET)
@@ -231,6 +241,14 @@ describe("saved review matching in chat", () => {
     expect(result.text).toContain("The Machinist (2004)")
     expect(result.text).toContain("Small Things Like These (2024)")
     expect(result.text).toContain("No saved review matched tenet.")
+  })
+
+  it("checks the title named in a hold request instead of reusing earlier targets", async () => {
+    const result = await chatTurns([requested, "Some titles did not match.", "Don't delete Seven yet."])
+    expect(result.calls.map((call) => call.toolName)).toEqual(["listReviews"])
+    expect(result.deleted).toEqual([])
+    expect(result.text).toContain("Se7en (1995)")
+    expect(result.text).not.toContain("The Machinist")
   })
 
   it("answers a title-and-year question using current saved rows", async () => {

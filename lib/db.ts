@@ -68,34 +68,31 @@ export type BatchInsertResult = {
 }
 
 type ReviewCandidate = Pick<Review, "id" | "title" | "year" | "watched_on" | "letterboxd_url">
+type ReviewCandidateSelector = { title: string; year?: number; watched_on?: string }
 
 export function normalizeReviewTitle(title: string): string {
   const normalized = title.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")
   return normalized === "seven" ? "se7en" : normalized
 }
 
-async function findReviewCandidates(
-  sql: Sql,
-  title: string,
-  year?: number,
-  watchedOn?: string,
-): Promise<ReviewCandidate[]> {
+function reviewCandidateQuery(sql: Sql, { title, year, watched_on }: ReviewCandidateSelector) {
   const key = normalizeReviewTitle(title)
   const titleKeys = key === "se7en" ? ["seven", "se7en"] : [key]
-  return (await sql`
+  return sql`
     SELECT id, title, year, to_char(watched_on, 'YYYY-MM-DD') AS watched_on, letterboxd_url
     FROM reviews
     WHERE regexp_replace(lower(title), '[^[:alnum:]]', '', 'g') = ANY(${titleKeys}::text[])
       AND (${year ?? null}::int IS NULL OR year = ${year ?? null})
-      AND (${watchedOn ?? null}::date IS NULL OR watched_on = ${watchedOn ?? null})
+      AND (${watched_on ?? null}::date IS NULL OR watched_on = ${watched_on ?? null})
     ORDER BY watched_on DESC, created_at DESC, id
     LIMIT 10
-  `) as ReviewCandidate[]
+  `
 }
 
 export interface ReviewRepository {
   listReviews(limit?: number): Promise<Review[]>
   findReviewCandidates(title: string, year?: number, watchedOn?: string): Promise<ReviewCandidate[]>
+  findReviewCandidateGroups(selectors: ReviewCandidateSelector[]): Promise<ReviewCandidate[][]>
   listReviewTitles(): Promise<string[]>
   createReviews(reviews: NewReview[]): Promise<BatchInsertResult>
   deleteReview(id: string): Promise<boolean>
@@ -157,8 +154,17 @@ export function createReviewRepository(databaseUrl: string): ReviewRepository {
       return createBatchReviews(requestSql(), reviews)
     },
 
-    findReviewCandidates(title: string, year?: number, watchedOn?: string): Promise<ReviewCandidate[]> {
-      return findReviewCandidates(requestSql(), title, year, watchedOn)
+    async findReviewCandidates(title: string, year?: number, watchedOn?: string): Promise<ReviewCandidate[]> {
+      return (await reviewCandidateQuery(requestSql(), { title, year, watched_on: watchedOn })) as ReviewCandidate[]
+    },
+
+    async findReviewCandidateGroups(selectors: ReviewCandidateSelector[]): Promise<ReviewCandidate[][]> {
+      if (!selectors.length) return []
+      const sql = requestSql()
+      return (await sql.transaction(
+        selectors.map((selector) => reviewCandidateQuery(sql, selector)),
+        { isolationLevel: "RepeatableRead", readOnly: true },
+      )) as ReviewCandidate[][]
     },
     deleteReview(id: string): Promise<boolean> {
       return deleteReview(requestSql(), id)

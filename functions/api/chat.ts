@@ -129,6 +129,12 @@ function asksToHoldDeletion(text: string): boolean {
   return /\b(?:don['’]t|do not|never)\s+(?:(?:actually|yet)\s+)?(?:delete|remove)\b|\b(?:before|without)\s+(?:deleting|removing)\b/i.test(text)
 }
 
+function heldDeleteRequest(text: string): string | undefined {
+  const match = text.trim().match(/^(?:please +)?(?:don['’]t|do not|never) +(?:delete|remove) +(.+?)(?: +yet)?[.!]?$/i)
+  const title = match?.[1].trim()
+  return title && !/^(?:yet|them|those|anything)$/i.test(title) ? title : undefined
+}
+
 function savedTitleQuestion(text: string) {
   const match = text.trim().match(/^(?:what (?:movie|film|review) is|do i have|is there) +(.+?) +(?:from +|\()(\d{4})\)?[?.!]?$/i)
   return match ? { title: match[1], year: Number(match[2]) } : null
@@ -231,23 +237,23 @@ async function runBatchDelete(
     target?.title ? [{ target: { ...target, title: target.title }, allowSplit }] : [],
   )
   const lookup = await runReviewTool(writer, "listReviews", { titles: namedTargets.map(({ target }) => target.title) }, async () => {
-    let savedTitles: Promise<string[]> | undefined
-    const groups = await Promise.all(namedTargets.map(async ({ target, allowSplit }): Promise<{
-      target: DeleteTarget & { title: string }
-      matches: ReviewCandidates
-    }[]> => {
-      const { title, year, watched_on } = target
-      const matches = await repository.findReviewCandidates(title, year, watched_on)
-      if (matches.length || !allowSplit || year !== undefined || watched_on || !/\s/.test(title)) return [{ target, matches }]
-
-      const split = splitSavedReviewTitles(title, await (savedTitles ??= repository.listReviewTitles()))
-      if (!split) return [{ target, matches }]
-
-      return Promise.all(split.map(async (name) => ({
-        target: { title: name },
-        matches: await repository.findReviewCandidates(name),
-      })))
-    }))
+    const matches = await repository.findReviewCandidateGroups(namedTargets.map(({ target }) => target))
+    const needsSplit = namedTargets.map(({ target, allowSplit }, index) =>
+      !matches[index].length && allowSplit && target.year === undefined && !target.watched_on && /\s/.test(target.title),
+    )
+    const savedTitles = needsSplit.includes(true) ? await repository.listReviewTitles() : []
+    const splits = namedTargets.map(({ target }, index) =>
+      needsSplit[index] ? splitSavedReviewTitles(target.title, savedTitles) : null,
+    )
+    const recoveredTitles = [...new Set(splits.flatMap((split) => split ?? []))]
+    const recoveredMatches = await repository.findReviewCandidateGroups(recoveredTitles.map((title) => ({ title })))
+    const recovered = new Map(recoveredTitles.map((title, index) => [title, recoveredMatches[index]]))
+    const groups = namedTargets.map(({ target }, index) =>
+      splits[index]?.map((title) => ({
+        target: { ...target, title },
+        matches: recovered.get(title) ?? [],
+      })) ?? [{ target, matches: matches[index] }],
+    )
     return [...new Map(groups.flat().map((entry) => {
       const { title, year, watched_on } = entry.target
       return [JSON.stringify([normalizeReviewTitle(title), year, watched_on]), entry]
@@ -446,9 +452,10 @@ export const onRequest: AppPagesFunction = async (context) => {
   const refersToPriorTitles = /^(?:(?:please|can you|could you|would you) +)?(?:delete|remove) +(?:those|them)(?: +reviews?)?[.!?]?$/i.test(latestText.trim()) ||
     /^no\b[\s\S]*\band (?:delete|remove) (?:those|them)[.!]?$/i.test(latestText.trim())
   if (readOnly || refersToPriorTitles) {
-    const previousRequest = messages.slice(0, -1).reverse()
-      .map((message) => deleteRequest(userText(message)))
-      .find((request) => request !== undefined)
+    const previousRequest = (readOnly ? heldDeleteRequest(latestText) : undefined) ??
+      messages.slice(0, -1).reverse()
+        .map((message) => deleteRequest(userText(message)))
+        .find((request) => request !== undefined)
     return createUIMessageStreamResponse({
       stream: createUIMessageStream<AdminChatMessage>({
         onError: () => readOnly
@@ -558,10 +565,8 @@ Use the film title as the selector. Include the release year or watch date only 
         }),
         execute: async ({ limit, titles }) => {
           if (titles) {
-            return Promise.all(titles.map(async (title) => ({
-              requestedTitle: title,
-              matches: await reviewRepository.findReviewCandidates(title),
-            })))
+            const matches = await reviewRepository.findReviewCandidateGroups(titles.map((title) => ({ title })))
+            return titles.map((title, index) => ({ requestedTitle: title, matches: matches[index] }))
           }
           const rows = await reviewRepository.listReviews(limit)
           return rows.map(({ id, title, year, rating, watched_on }) => ({
