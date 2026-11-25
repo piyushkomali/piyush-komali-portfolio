@@ -76,6 +76,7 @@ function latestSuccessfulReviewMutationKey(messages: AdminChatMessage[]): string
       if (part.type === "data-review-import" && !("error" in part.data) && part.data.created.length > 0) {
         return `${message.id}:${partIndex}`
       }
+      if (part.type === "data-review-delete" && part.data.ok) return `${message.id}:${partIndex}`
       if (!isToolUIPart(part) || part.state !== "output-available") continue
       if (part.type === "tool-deleteReview" && (part.output as { ok?: boolean })?.ok) {
         return part.toolCallId
@@ -108,6 +109,8 @@ export function AdminDashboard() {
   const [reviews, setReviews] = useState<ReviewRow[]>([])
   const [reviewsLoading, setReviewsLoading] = useState(true)
   const [reviewsError, setReviewsError] = useState<string | null>(null)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [deleteMessage, setDeleteMessage] = useState("")
   const latestRequestId = useRef(0)
   const reviewMutationKey = latestSuccessfulReviewMutationKey(messages)
 
@@ -157,12 +160,21 @@ export function AdminDashboard() {
     await sendMessage({ text })
   }
 
-  async function onDelete(id: string) {
-    if (!confirm("Delete this review?")) return
-    const res = await fetch(`/api/admin/reviews?id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    })
-    if (res.ok) loadReviews()
+  async function onDelete({ id, title }: ReviewRow) {
+    if (deletingId) return
+    setDeletingId(id)
+    setDeleteMessage("")
+    try {
+      const res = await fetch(`/api/admin/reviews?id=${encodeURIComponent(id)}`, { method: "DELETE" })
+      if (!res.ok) throw new Error("Delete request failed")
+      const { ok } = await res.json() as { ok: boolean }
+      setDeleteMessage(ok ? `Deleted the review for ${title}.` : `The review for ${title} was already absent.`)
+      await loadReviews()
+    } catch {
+      setDeleteMessage(`Could not delete the review for ${title}. Try again.`)
+    } finally {
+      setDeletingId(null)
+    }
   }
 
   async function onLogout() {
@@ -312,6 +324,7 @@ export function AdminDashboard() {
           </div>
 
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
+            {deleteMessage && <output className="block text-xs text-white/75">{deleteMessage}</output>}
             {reviewsLoading && (
               <p className="text-xs text-white/40">Loading…</p>
             )}
@@ -368,11 +381,12 @@ export function AdminDashboard() {
                     )}
                   </div>
                   <button
-                    onClick={() => onDelete(r.id)}
-                    className="text-[11px] text-white/40 hover:text-red-400"
-                    title="Delete"
+                    onClick={() => onDelete(r)}
+                    disabled={deletingId !== null}
+                    aria-label={`Delete review for ${r.title}, watched ${r.watched_on}`}
+                    className="text-[11px] text-white/65 hover:text-red-400 disabled:opacity-50"
                   >
-                    Delete
+                    {deletingId === r.id ? "Deleting…" : "Delete"}
                   </button>
                 </li>
               ))}

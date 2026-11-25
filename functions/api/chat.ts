@@ -11,11 +11,10 @@ import {
 } from "ai"
 import { z } from "zod"
 import { createReviewRepository, type NewReview, type ReviewRepository } from "../../lib/db"
-import { createDeleteConfirmation, isConfirmedDeleteMessage } from "../../lib/delete-confirmation"
 import { parseLetterboxdHtml } from "../../lib/letterboxd-html"
 import { looksLikeHtml, normalizeLetterboxdUrl } from "../../lib/letterboxd"
 import { searchMovie } from "../../lib/tmdb"
-import { isAdmin, sessionSecret } from "../_shared/auth"
+import { isAdmin } from "../_shared/auth"
 import { json, methodNotAllowed } from "../_shared/http"
 import type { AppPagesFunction } from "../types"
 
@@ -55,7 +54,84 @@ export type ImportResult =
   | { error: string }
   | { created: ImportEntry[]; duplicates: ImportEntry[]; failed: ImportEntry[] }
 
-export type AdminChatMessage = UIMessage<unknown, { "review-import": ImportResult }>
+const deleteTargetSchema = z.object({
+  id: z.string().uuid().optional(),
+  title: z.string().trim().regex(/[\p{L}\p{N}]/u).optional(),
+  year: z.number().int().min(1878).max(2200).optional(),
+  watched_on: isoDate.optional(),
+})
+
+type DeleteTarget = z.infer<typeof deleteTargetSchema>
+type DeleteResult =
+  | { ok: true; status: "deleted" }
+  | { ok: false; status: "absent" | "target_required" | "already_attempted" }
+  | { ok: false; status: "ambiguous"; matches: Awaited<ReturnType<ReviewRepository["findReviewCandidates"]>> }
+
+export type AdminChatMessage = UIMessage<unknown, {
+  "review-import": ImportResult
+  "review-delete": DeleteResult
+}>
+
+async function deleteSavedReview(repository: ReviewRepository, target: DeleteTarget): Promise<DeleteResult> {
+  if (target.id) {
+    return await repository.deleteReview(target.id) ? { ok: true, status: "deleted" } : { ok: false, status: "absent" }
+  }
+  if (!target.title) return { ok: false, status: "target_required" }
+
+  const matches = await repository.findReviewCandidates(target.title, target.year, target.watched_on)
+  if (matches.length > 1) return { ok: false, status: "ambiguous", matches }
+  const match = matches[0]
+  return match && await repository.deleteReview(match.id) ? { ok: true, status: "deleted" } : { ok: false, status: "absent" }
+}
+
+function directDeleteTarget(text: string): DeleteTarget | null {
+  const input = text.trim().match(/^(?:please +)?delete +(?:the +)?(?:review(?: +(?:for|of|with +id))? +)?(.+?)\.?$/i)
+  if (!input) return null
+  const value = input[1].replace(/ +please[.!]?$/i, "").trim()
+  if (z.string().uuid().safeParse(value).success) return { id: value }
+
+  const titleAndDate = value.match(/^(.*?)(?: +\((\d{4})\))?(?: +watched(?: +on)? +(\d{4}-\d{2}-\d{2}))?$/i)
+  const title = titleAndDate?.[1].replace(/^["“]|["”]$/g, "")
+  if (!title || /^(?:this review|that review|the one|all reviews|both reviews|review)$/i.test(title)) return null
+  const target = deleteTargetSchema.safeParse({
+    title,
+    year: titleAndDate?.[2] ? Number(titleAndDate[2]) : undefined,
+    watched_on: titleAndDate?.[3],
+  })
+  return target.success ? target.data : null
+}
+
+function userText(message: AdminChatMessage | undefined): string {
+  if (message?.role !== "user" || !Array.isArray(message.parts)) return ""
+  return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("")
+}
+
+function deleteClarificationTarget(messages: AdminChatMessage[], latestText: string): DeleteTarget | null {
+  const previousReply = messages.at(-2)
+  const askedWhich = previousReply?.role === "assistant" && Array.isArray(previousReply.parts) &&
+    previousReply.parts.some((part) => part.type === "data-review-delete" && part.data?.status === "ambiguous")
+  if (!askedWhich) return null
+  const originalTarget = directDeleteTarget(userText(messages.at(-3)))
+  if (!originalTarget?.title) return null
+
+  const selection = latestText.trim().replace(/[.!]$/, "")
+  if (z.string().uuid().safeParse(selection).success) return { id: selection }
+  const watchedOn = selection.match(/^(?:(?:the one (?:i )?watched(?: on)?|on) )?(\d{4}-\d{2}-\d{2})$/i)?.[1]
+  return watchedOn && isoDate.safeParse(watchedOn).success ? { ...originalTarget, watched_on: watchedOn } : null
+}
+
+function deleteReply(result: DeleteResult, target: DeleteTarget): string {
+  if (result.status === "deleted") return target.title ? `Deleted the review for ${target.title}.` : "Deleted the review."
+  if (result.status === "absent") return target.title
+    ? `No saved review matched ${target.title}. It may already be absent.`
+    : "That review was already absent."
+  if (result.status !== "ambiguous") return "Which review would you like to delete?"
+
+  const choices = result.matches.map(({ title, year, watched_on, id }) =>
+    `• ${title}${year ? ` (${year})` : ""}, watched ${watched_on} · ${id}`,
+  )
+  return `Which review should I delete? Reply with the watch date or review ID.\n\n${choices.join("\n")}`
+}
 
 function todayInNewYork(): string {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -169,10 +245,7 @@ export const onRequest: AppPagesFunction = async (context) => {
   const reviewRepository = createReviewRepository(context.env.DATABASE_URL)
 
   const today = todayInNewYork()
-  const latest = messages.at(-1)
-  const latestText = latest?.role === "user" && Array.isArray(latest.parts)
-    ? latest.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("")
-    : ""
+  const latestText = userText(messages.at(-1))
   const html = parseLetterboxdHtml(latestText, today)
   if (html) {
     return createUIMessageStreamResponse({
@@ -198,8 +271,26 @@ export const onRequest: AppPagesFunction = async (context) => {
     })
   }
 
+  const deleteTarget = directDeleteTarget(latestText) ?? deleteClarificationTarget(messages, latestText)
+  if (deleteTarget) {
+    return createUIMessageStreamResponse({
+      stream: createUIMessageStream<AdminChatMessage>({
+        onError: () => "Could not delete the review. Try again.",
+        execute: async ({ writer }) => {
+          const result = await deleteSavedReview(reviewRepository, deleteTarget)
+          writer.write({ type: "data-review-delete", data: result })
+          const id = crypto.randomUUID()
+          writer.write({ type: "text-start", id })
+          writer.write({ type: "text-delta", id, delta: deleteReply(result, deleteTarget) })
+          writer.write({ type: "text-end", id })
+        },
+      }),
+    })
+  }
+
   const workersAI = createWorkersAI({ binding: context.env.AI })
   let importCalled = false
+  let deleteAttempted = false
   const result = streamText({
     model: workersAI(MODEL, { reasoning_effort: "low" }),
     system: `You are the CMS assistant for Piyush Komali's film review database.
@@ -217,10 +308,12 @@ FIELD RULES
 - every review requires its own explicitly supplied Letterboxd review permalink, including any numbered rewatch suffix. If any URL is missing or unclear, ask for it before calling importReviews. A generic film URL is not a review permalink.
 - never invent details.
 
-After a tool result, clearly report created reviews, skipped duplicates, and failed TMDB matches. You may also list reviews. To delete, first call requestDeleteReview with the review id and show the returned confirmation phrase exactly. Ask the user to send that phrase as their entire next message. Only then call deleteReview for the same id. Never call both deletion tools in one turn.`,
+After an import, report created reviews, skipped duplicates, and failed TMDB matches. You may also list reviews.
+
+For an explicit request to delete one saved review, call deleteReview immediately. If the admin names a film, use its title as the selector and include the release year or watch date only if the admin specified it or selected it in response to an ambiguity question. Use a review ID only when the latest user message explicitly includes it. If multiple reviews match, show their watch dates and, when useful, Letterboxd links or review IDs, and ask which one they mean. Once they choose, delete directly. Never ask for a separate confirmation phrase or ask for an ID when a title or watch date identifies the review. Report exactly what the tool returned. Say the review was deleted only when the tool reports status "deleted".`,
     messages: await convertToModelMessages(messages.map((message) => ({
       ...message,
-      parts: message.parts.map((part) =>
+      parts: message.parts.filter((part) => part.type !== "tool-requestDeleteReview").map((part) =>
         part.type === "text" && message.role === "user" && looksLikeHtml(part.text)
           ? { ...part, text: "[Letterboxd HTML paste]" }
           : part,
@@ -254,23 +347,14 @@ After a tool result, clearly report created reviews, skipped duplicates, and fai
           }))
         },
       }),
-      requestDeleteReview: tool({
-        description: "Prepare a short-lived confirmation phrase for deleting a review. Show the full phrase to the user and wait for their next message.",
-        inputSchema: z.object({ id: z.string().uuid() }),
-        execute: async ({ id }) => ({
-          confirmationPhrase: await createDeleteConfirmation(id, sessionSecret(context.env)),
-          instruction: "Ask the user to send this exact phrase as their entire next message.",
-        }),
-      }),
       deleteReview: tool({
-        description: "Delete a review by id only after the user's latest message exactly matches the signed confirmation phrase from requestDeleteReview.",
-        inputSchema: z.object({ id: z.string().uuid() }),
-        execute: async ({ id }) => {
-          // Client-supplied assistant history cannot authorize deletion.
-          if (!(await isConfirmedDeleteMessage(messages, id, sessionSecret(context.env)))) {
-            return { ok: false, error: "Confirmation required. Call requestDeleteReview and wait for the user's exact reply." }
-          }
-          return { ok: await reviewRepository.deleteReview(id) }
+        description: "Delete one saved review when the admin explicitly requests it. Use the film title and any specified release year or watch date, or a review ID supplied in the latest user message. A title matching multiple rows returns choices without deleting.",
+        inputSchema: deleteTargetSchema,
+        execute: async ({ id, ...selector }): Promise<DeleteResult> => {
+          if (deleteAttempted) return { ok: false, status: "already_attempted" }
+          deleteAttempted = true
+          const suppliedId = id && latestText.toLowerCase().includes(id.toLowerCase()) ? id : undefined
+          return deleteSavedReview(reviewRepository, { ...selector, id: suppliedId })
         },
       }),
     },

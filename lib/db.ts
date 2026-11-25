@@ -67,8 +67,29 @@ export type BatchInsertResult = {
   duplicateIndexes: number[]
 }
 
+type ReviewCandidate = Pick<Review, "id" | "title" | "year" | "watched_on" | "letterboxd_url">
+
+async function findReviewCandidates(
+  sql: Sql,
+  title: string,
+  year?: number,
+  watchedOn?: string,
+): Promise<ReviewCandidate[]> {
+  return (await sql`
+    SELECT id, title, year, to_char(watched_on, 'YYYY-MM-DD') AS watched_on, letterboxd_url
+    FROM reviews
+    WHERE regexp_replace(lower(title), '[^[:alnum:]]', '', 'g') =
+          regexp_replace(lower(${title}), '[^[:alnum:]]', '', 'g')
+      AND (${year ?? null}::int IS NULL OR year = ${year ?? null})
+      AND (${watchedOn ?? null}::date IS NULL OR watched_on = ${watchedOn ?? null})
+    ORDER BY watched_on DESC, created_at DESC, id
+    LIMIT 10
+  `) as ReviewCandidate[]
+}
+
 export interface ReviewRepository {
   listReviews(limit?: number): Promise<Review[]>
+  findReviewCandidates(title: string, year?: number, watchedOn?: string): Promise<ReviewCandidate[]>
   createReviews(reviews: NewReview[]): Promise<BatchInsertResult>
   deleteReview(id: string): Promise<boolean>
 }
@@ -123,6 +144,9 @@ export function createReviewRepository(databaseUrl: string): ReviewRepository {
       return createBatchReviews(requestSql(), reviews)
     },
 
+    findReviewCandidates(title: string, year?: number, watchedOn?: string): Promise<ReviewCandidate[]> {
+      return findReviewCandidates(requestSql(), title, year, watchedOn)
+    },
     deleteReview(id: string): Promise<boolean> {
       return deleteReview(requestSql(), id)
     },
