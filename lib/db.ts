@@ -96,6 +96,7 @@ async function findReviewCandidates(
 export interface ReviewRepository {
   listReviews(limit?: number): Promise<Review[]>
   findReviewCandidates(title: string, year?: number, watchedOn?: string): Promise<ReviewCandidate[]>
+  listReviewTitles(): Promise<string[]>
   createReviews(reviews: NewReview[]): Promise<BatchInsertResult>
   deleteReview(id: string): Promise<boolean>
 }
@@ -143,6 +144,12 @@ export function createReviewRepository(databaseUrl: string): ReviewRepository {
   return {
     listReviews(limit = 100): Promise<Review[]> {
       return listReviews(requestSql(), limit)
+    },
+
+    async listReviewTitles(): Promise<string[]> {
+      const sql = requestSql()
+      const rows = await sql`SELECT DISTINCT title FROM reviews`
+      return rows.map(({ title }) => String(title))
     },
 
     createReviews(reviews: NewReview[]): Promise<BatchInsertResult> {

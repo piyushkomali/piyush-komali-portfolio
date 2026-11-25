@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { http, HttpResponse } from "msw/http"
 import { setupServer } from "msw/node"
+import { splitSavedReviewTitles } from "@/lib/review-delete-matching"
 import { makeSessionCookie } from "@/lib/auth"
 
 import { onRequest as chat } from "@/functions/api/chat"
@@ -129,6 +130,9 @@ it("runs one lookup and one delete tool per title in a single admin chat turn", 
       deleted.push(params[0])
       return HttpResponse.json({ fields: fields.slice(0, 1), rows: [[params[0]]] })
     }
+    if (query.includes("SELECT DISTINCT title")) {
+      return HttpResponse.json({ fields: [fields[1]], rows: [...saved.keys()].map((title) => [title]) })
+    }
     const keys = params[0]
     const entry = [...saved].find(([key]) => keys.includes(`"${key}"`))
     return HttpResponse.json({
@@ -158,4 +162,80 @@ it("runs one lookup and one delete tool per title in a single admin chat turn", 
   expect(chunks.filter((chunk) => chunk.type === "tool-output-available").slice(1).map((chunk) => chunk.output.status))
     .toEqual(["deleted", "deleted", "ambiguous", "absent"])
   expect(deleted).toEqual(["1", "2"])
+})
+
+
+describe("saved review matching in chat", () => {
+  const requested = "delete seven the machinist small things like these and tenet"
+  const rows = [
+    ["1", "Se7en", "1995", "2025-09-19", null],
+    ["2", "The Machinist", "2004", "2025-11-03", null],
+    ["3", "Small Things Like These", "2024", "2025-12-02", null],
+  ]
+  const keys = ["se7en", "themachinist", "smallthingslikethese"]
+  const fields = ["id", "title", "year", "watched_on", "letterboxd_url"]
+    .map((name) => ({ name, dataTypeID: name === "year" ? 23 : 25 }))
+
+  async function chatTurns(turns: string[]) {
+    const deleted: string[] = []
+    server.use(http.post(databaseEndpoint, async ({ request }) => {
+      const { query, params } = await request.json() as { query: string; params: string[] }
+      if (query.includes("DELETE FROM reviews")) {
+        deleted.push(params[0])
+        return HttpResponse.json({ fields: fields.slice(0, 1), rows: [[params[0]]] })
+      }
+      if (query.includes("SELECT DISTINCT title")) {
+        return HttpResponse.json({ fields: [fields[1]], rows: rows.map((row) => [row[1]]) })
+      }
+      return HttpResponse.json({
+        fields,
+        rows: rows.filter((_, index) => params[0].includes(`"${keys[index]}"`)),
+      })
+    }))
+    const session = await makeSessionCookie(env.ADMIN_SESSION_SECRET)
+    const response = await chat({
+      env: { ...env, DATABASE_URL: databaseUrl },
+      request: new Request("https://example.com/api/chat", {
+        method: "POST",
+        headers: { Cookie: `pk_admin=${session}` },
+        body: JSON.stringify({ messages: turns.map((text, index) => ({
+          id: String(index), role: index % 2 === 0 ? "user" : "assistant", parts: [{ type: "text", text }],
+        })) }),
+      }),
+    } as Parameters<typeof chat>[0])
+    const chunks = (await response.text()).split("\n")
+      .flatMap((line) => line.startsWith("data: {") ? [JSON.parse(line.slice(6))] : [])
+    const calls = chunks.filter((chunk) => chunk.type === "tool-input-available")
+    const text = chunks.filter((chunk) => chunk.type === "text-delta").map((chunk) => chunk.delta).join("")
+    return { calls, deleted, text }
+  }
+
+  it("keeps an unresolved phrase intact when coverage is incomplete or there are multiple valid splits", () => {
+    expect(splitSavedReviewTitles("seven unknown title", ["Se7en"])).toBeNull()
+    expect(splitSavedReviewTitles("a b c", ["A", "A B", "B C", "C"])).toBeNull()
+  })
+
+  it("recovers adjacent saved titles and leaves a missing title separate", async () => {
+    const result = await chatTurns([requested])
+    expect(result.calls.filter((call) => call.toolName === "deleteReview").map((call) => call.input.title))
+      .toEqual(["Se7en", "The Machinist", "Small Things Like These", "tenet"])
+    expect(result.deleted).toEqual(["1", "2", "3"])
+    expect(result.text).toContain("No saved review matched tenet.")
+  })
+
+  it("matches the prior request against Neon without writing when asked to hold deletion", async () => {
+    const result = await chatTurns([requested, "Some titles did not match.", "Come back to me matching the movies, don't delete yet"])
+    expect(result.calls.map((call) => call.toolName)).toEqual(["listReviews"])
+    expect(result.deleted).toEqual([])
+    expect(result.text).toContain("Se7en (1995)")
+    expect(result.text).toContain("The Machinist (2004)")
+    expect(result.text).toContain("Small Things Like These (2024)")
+    expect(result.text).toContain("No saved review matched tenet.")
+  })
+
+  it("answers a title-and-year question using current saved rows", async () => {
+    const result = await chatTurns(["what movie is seven from 2019"])
+    expect(result.deleted).toEqual([])
+    expect(result.text).toBe("No saved review matched seven (2019). Saved title matches: Se7en (1995).")
+  })
 })

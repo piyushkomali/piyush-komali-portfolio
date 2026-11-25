@@ -15,6 +15,7 @@ import { z } from "zod"
 import { createReviewRepository, normalizeReviewTitle, type NewReview, type ReviewRepository } from "../../lib/db"
 import { parseLetterboxdHtml } from "../../lib/letterboxd-html"
 import { looksLikeHtml, normalizeLetterboxdUrl } from "../../lib/letterboxd"
+import { splitSavedReviewTitles } from "../../lib/review-delete-matching"
 import { searchMovie } from "../../lib/tmdb"
 import { isAdmin } from "../_shared/auth"
 import { json, methodNotAllowed } from "../_shared/http"
@@ -124,6 +125,15 @@ function splitDeleteRequest(request: string, preferCommas = true): string[] {
   return titles.map((title) => title.trim()).filter(Boolean)
 }
 
+function asksToHoldDeletion(text: string): boolean {
+  return /\b(?:don['’]t|do not|never)\s+(?:(?:actually|yet)\s+)?(?:delete|remove)\b|\b(?:before|without)\s+(?:deleting|removing)\b/i.test(text)
+}
+
+function savedTitleQuestion(text: string) {
+  const match = text.trim().match(/^(?:what (?:movie|film|review) is|do i have|is there) +(.+?) +(?:from +|\()(\d{4})\)?[?.!]?$/i)
+  return match ? { title: match[1], year: Number(match[2]) } : null
+}
+
 function userText(message: AdminChatMessage | undefined): string {
   if (message?.role !== "user" || !Array.isArray(message.parts)) return ""
   return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("")
@@ -188,11 +198,12 @@ async function runBatchDelete(
   writer: UIMessageStreamWriter<AdminChatMessage>,
   repository: ReviewRepository,
   titles: string[],
+  readOnly = false,
 ) {
   // A comma-delimited list can still use "and" for its last two titles.
   const last = titles[titles.length - 1]
   const lastParts = splitDeleteRequest(last, false)
-  if (lastParts.length > 1) {
+  if (titles.length > 1 && lastParts.length > 1) {
     const joined = parseDeleteTarget(last)
     if (!joined?.title || (await repository.findReviewCandidates(joined.title, joined.year, joined.watched_on)).length === 0) {
       titles = [...titles.slice(0, -1), ...lastParts]
@@ -206,28 +217,63 @@ async function runBatchDelete(
 
   const targets = [...new Map(titles.map((title) => {
     const target = parseDeleteTarget(title)
-    return [JSON.stringify([target?.id ?? normalizeReviewTitle(target?.title ?? ""), target?.year, target?.watched_on]), target]
+    return [JSON.stringify([target?.id ?? normalizeReviewTitle(target?.title ?? ""), target?.year, target?.watched_on]), {
+      target,
+      allowSplit: !/^["“]/.test(title),
+    }]
   })).values()]
-  if (targets.some((target) => !target?.title)) {
+  if (targets.some(({ target }) => !target?.title)) {
     writeText(writer, "Use a film title for each review in a multi-review request. Separate titles with commas or 'and'.")
     return
   }
 
-  const namedTargets = targets.filter((target): target is DeleteTarget & { title: string } => !!target?.title)
-  const lookup = await runReviewTool(writer, "listReviews", { titles: namedTargets.map(({ title }) => title) },
-    () => Promise.all(namedTargets.map(async ({ title, year, watched_on }) => ({
-      requestedTitle: title,
-      matches: await repository.findReviewCandidates(title, year, watched_on),
-    }))),
+  const namedTargets = targets.flatMap(({ target, allowSplit }) =>
+    target?.title ? [{ target: { ...target, title: target.title }, allowSplit }] : [],
   )
+  const lookup = await runReviewTool(writer, "listReviews", { titles: namedTargets.map(({ target }) => target.title) }, async () => {
+    let savedTitles: Promise<string[]> | undefined
+    const groups = await Promise.all(namedTargets.map(async ({ target, allowSplit }): Promise<{
+      target: DeleteTarget & { title: string }
+      matches: ReviewCandidates
+    }[]> => {
+      const { title, year, watched_on } = target
+      const matches = await repository.findReviewCandidates(title, year, watched_on)
+      if (matches.length || !allowSplit || year !== undefined || watched_on || !/\s/.test(title)) return [{ target, matches }]
+
+      const split = splitSavedReviewTitles(title, await (savedTitles ??= repository.listReviewTitles()))
+      if (!split) return [{ target, matches }]
+
+      return Promise.all(split.map(async (name) => ({
+        target: { title: name },
+        matches: await repository.findReviewCandidates(name),
+      })))
+    }))
+    return [...new Map(groups.flat().map((entry) => {
+      const { title, year, watched_on } = entry.target
+      return [JSON.stringify([normalizeReviewTitle(title), year, watched_on]), entry]
+    })).values()]
+  })
   if (!lookup) {
     writeText(writer, "I couldn't look up the saved reviews. Try again.")
     return
   }
 
+  if (readOnly) {
+    const replies = lookup.map(({ target, matches }) => matches.length
+      ? matches.map(({ title, year, watched_on }) =>
+        `• ${title}${year ? ` (${year})` : ""}, watched ${watched_on}`,
+      ).join("\n")
+      : `• No saved review matched ${target.title}.`)
+    writeText(writer, `Matching saved reviews. No reviews deleted.\n\n${replies.join("\n")}`)
+    return
+  }
+  if (lookup.length > MAX_DELETE_TARGETS) {
+    writeText(writer, `You can delete up to ${MAX_DELETE_TARGETS} named reviews per message.`)
+    return
+  }
+
   const replies: string[] = []
-  for (const [index, target] of namedTargets.entries()) {
-    const { matches } = lookup[index]
+  for (const { target, matches } of lookup) {
     const result = await runReviewTool(writer, "deleteReview", target, () => deleteFromMatches(repository, matches))
     replies.push(result ? deleteReply(result, target) : `Could not delete the review for ${target.title}.`)
   }
@@ -372,6 +418,49 @@ export const onRequest: AppPagesFunction = async (context) => {
     })
   }
 
+  const titleQuestion = savedTitleQuestion(latestText)
+  if (titleQuestion) {
+    return createUIMessageStreamResponse({
+      stream: createUIMessageStream<AdminChatMessage>({
+        onError: () => "Could not look up that saved review. Try again.",
+        execute: async ({ writer }) => {
+          const { title, year } = titleQuestion
+          const rows = await runReviewTool(writer, "listReviews", { titles: [title] },
+            () => reviewRepository.findReviewCandidates(title),
+          )
+          if (!rows) return
+          const matches = rows.filter((row) => row.year === year)
+          if (matches.length) {
+            writeText(writer, matches.map((row) => `${row.title} (${row.year}), watched ${row.watched_on}.`).join("\n"))
+            return
+          }
+          const otherTitles = [...new Set(rows.map((row) => row.year ? `${row.title} (${row.year})` : row.title))]
+          const note = otherTitles.length ? ` Saved title matches: ${otherTitles.join(", ")}.` : ""
+          writeText(writer, `No saved review matched ${title} (${year}).${note}`)
+        },
+      }),
+    })
+  }
+
+  const readOnly = asksToHoldDeletion(latestText)
+  const refersToPriorTitles = /^(?:(?:please|can you|could you|would you) +)?(?:delete|remove) +(?:those|them)(?: +reviews?)?[.!?]?$/i.test(latestText.trim()) ||
+    /^no\b[\s\S]*\band (?:delete|remove) (?:those|them)[.!]?$/i.test(latestText.trim())
+  if (readOnly || refersToPriorTitles) {
+    const previousRequest = messages.slice(0, -1).reverse()
+      .map((message) => deleteRequest(userText(message)))
+      .find((request) => request !== undefined)
+    return createUIMessageStreamResponse({
+      stream: createUIMessageStream<AdminChatMessage>({
+        onError: () => readOnly
+          ? "Could not look up the saved reviews. No reviews were deleted."
+          : "Could not finish the delete request. Check the tool results before trying again.",
+        execute: ({ writer }) => previousRequest
+          ? runBatchDelete(writer, reviewRepository, splitDeleteRequest(previousRequest), readOnly)
+          : writeText(writer, "No reviews deleted. Which titles should I check?"),
+      }),
+    })
+  }
+
   const request = deleteRequest(latestText)
   const titles = request ? splitDeleteRequest(request) : []
   const deleteTarget = (request ? parseDeleteTarget(request) : null) ?? deleteClarificationTarget(messages, latestText)
@@ -387,8 +476,15 @@ export const onRequest: AppPagesFunction = async (context) => {
             return runBatchDelete(writer, reviewRepository, titles)
           }
           if (deleteTarget) {
-            const result = exactMatches
-              ? await deleteFromMatches(reviewRepository, exactMatches)
+            const matches = exactMatches ?? (deleteTarget.title
+              ? await reviewRepository.findReviewCandidates(deleteTarget.title, deleteTarget.year, deleteTarget.watched_on)
+              : undefined)
+            if (matches?.length === 0 && deleteTarget.title && !deleteTarget.year && !deleteTarget.watched_on &&
+              /\s/.test(deleteTarget.title) && request && !/^["“]/.test(request)) {
+              return runBatchDelete(writer, reviewRepository, [request])
+            }
+            const result = matches
+              ? await deleteFromMatches(reviewRepository, matches)
               : await deleteSavedReview(reviewRepository, deleteTarget)
             writer.write({ type: "data-review-delete", data: result })
             writeText(writer, deleteReply(result, deleteTarget))
@@ -419,7 +515,9 @@ FIELD RULES
 - every review requires its own explicitly supplied Letterboxd review permalink, including any numbered rewatch suffix. If any URL is missing or unclear, ask for it before calling importReviews. A generic film URL is not a review permalink.
 - never invent details.
 
-After an import, report created reviews, skipped duplicates, and failed TMDB matches. You may also list reviews.
+After an import, report created reviews, skipped duplicates, and failed TMDB matches.
+
+For any question about saved reviews, look them up in the current request. Old messages and prior tool results can be stale. Only name saved titles, release years, or watch dates returned by the current lookup. A limited list is not the entire catalog. Do not infer other titles from actors, directors, or public film knowledge.
 
 For an explicit delete request, identify every film title the user named. If there is more than one title, call listReviews once with the titles in its titles array, then call deleteReview separately for each title. Continue until you have handled every requested title, even when one is absent or ambiguous. Never combine multiple film titles into a single deleteReview input. Seven and Se7en are alternate spellings of the same title.
 Use the film title as the selector. Include the release year or watch date only if the user specified it or selected it in response to a question. Use a review ID only when the latest user message explicitly includes it. If multiple reviews match a title, show their watch dates and review IDs and ask which one the user means. Never guess or ask for a separate confirmation phrase. Summarize the tool outcomes for each title only after the tool calls. Say a review was deleted only when the tool reports status "deleted".`,
@@ -437,6 +535,9 @@ Use the film title as the selector. Include the release year or watch date only 
         : undefined,
     }),
     stopWhen: stepCountIs(MAX_DELETE_TARGETS + 3),
+    activeTools: /^(?:(?:please|can you|could you|would you) +)?(?:delete|remove)\b/i.test(latestText.trim())
+      ? undefined
+      : ["importReviews", "listReviews"],
     tools: {
       importReviews: tool({
         description: `Validate and atomically import one complete batch of 1 to ${MAX_IMPORT_SIZE} reviews. Call exactly once per user paste.`,
