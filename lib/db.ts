@@ -69,17 +69,23 @@ export type BatchInsertResult = {
 
 type ReviewCandidate = Pick<Review, "id" | "title" | "year" | "watched_on" | "letterboxd_url">
 
+export function normalizeReviewTitle(title: string): string {
+  const normalized = title.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")
+  return normalized === "seven" ? "se7en" : normalized
+}
+
 async function findReviewCandidates(
   sql: Sql,
   title: string,
   year?: number,
   watchedOn?: string,
 ): Promise<ReviewCandidate[]> {
+  const key = normalizeReviewTitle(title)
+  const titleKeys = key === "se7en" ? ["seven", "se7en"] : [key]
   return (await sql`
     SELECT id, title, year, to_char(watched_on, 'YYYY-MM-DD') AS watched_on, letterboxd_url
     FROM reviews
-    WHERE regexp_replace(lower(title), '[^[:alnum:]]', '', 'g') =
-          regexp_replace(lower(${title}), '[^[:alnum:]]', '', 'g')
+    WHERE regexp_replace(lower(title), '[^[:alnum:]]', '', 'g') = ANY(${titleKeys}::text[])
       AND (${year ?? null}::int IS NULL OR year = ${year ?? null})
       AND (${watchedOn ?? null}::date IS NULL OR watched_on = ${watchedOn ?? null})
     ORDER BY watched_on DESC, created_at DESC, id

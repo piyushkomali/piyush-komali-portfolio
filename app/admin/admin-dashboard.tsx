@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback, useRef } from "react"
 import { useChat } from "@ai-sdk/react"
-import { DefaultChatTransport, isToolUIPart } from "ai"
+import { DefaultChatTransport, getToolName, isToolUIPart } from "ai"
 import { looksLikeHtml } from "@/lib/letterboxd"
 import type { AdminChatMessage, ImportResult } from "@/functions/api/chat"
 
@@ -67,6 +67,39 @@ function ImportSummary({ result }: { result: ImportResult }) {
   )
 }
 
+function ToolActivity({ part }: { part: Parameters<typeof getToolName>[0] }) {
+  const name = getToolName(part)
+  const input = part.input as { title?: string; titles?: string[] } | undefined
+  const target = typeof input?.title === "string" ? input.title :
+    Array.isArray(input?.titles) ? input.titles.join(", ") : undefined
+  const result = part.output as { status?: string } | undefined
+  let status = "Running"
+  if (part.state === "output-available") {
+    status = result?.status === "deleted" ? "Deleted" :
+      result?.status === "absent" ? "No match" :
+      result?.status === "ambiguous" ? "Needs a choice" :
+      result?.status === "target_required" || result?.status === "already_attempted" || result?.status === "limit_reached"
+        ? "Skipped" : "Finished"
+  } else if (part.state === "output-error" || part.state === "output-denied") {
+    status = "Failed"
+  }
+
+  return (
+    <details className="mt-2 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-xs">
+      <summary className="cursor-pointer break-words text-white/75">
+        <code>{name}</code>{target ? ` · ${target}` : ""} · {status}
+      </summary>
+      {part.input !== undefined && (
+        <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all text-white/65">{JSON.stringify(part.input, null, 2)}</pre>
+      )}
+      {part.state === "output-available" && (
+        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all text-white/65">{JSON.stringify(part.output, null, 2)}</pre>
+      )}
+      {part.state === "output-error" && <p role="alert" className="mt-1 text-red-300">{part.errorText}</p>}
+    </details>
+  )
+}
+
 function latestSuccessfulReviewMutationKey(messages: AdminChatMessage[]): string | null {
   for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex--) {
     const message = messages[messageIndex]
@@ -112,6 +145,7 @@ export function AdminDashboard() {
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [deleteMessage, setDeleteMessage] = useState("")
   const latestRequestId = useRef(0)
+  const lastRefreshedMutation = useRef<string | null>(null)
   const reviewMutationKey = latestSuccessfulReviewMutationKey(messages)
 
   const loadReviews = useCallback(async () => {
@@ -147,9 +181,11 @@ export function AdminDashboard() {
   }, [loadReviews])
 
   useEffect(() => {
-    // oxlint-disable-next-line react/set-state-in-effect -- Refresh reviews and loading state after a chat mutation.
-    if (reviewMutationKey) loadReviews()
-  }, [reviewMutationKey, loadReviews])
+    if (busy || !reviewMutationKey || lastRefreshedMutation.current === reviewMutationKey) return
+    lastRefreshedMutation.current = reviewMutationKey
+    // oxlint-disable-next-line react/set-state-in-effect -- Refresh once after all chat mutations finish.
+    loadReviews()
+  }, [busy, reviewMutationKey, loadReviews])
 
   async function onSend(e: React.FormEvent) {
     e.preventDefault()
@@ -247,10 +283,15 @@ export function AdminDashboard() {
                   )}
                   {message.parts.map((part, index) => {
                     if (part.type === "data-review-import") return <ImportSummary key={index} result={part.data} />
-                    if (!isToolUIPart(part) || part.type !== "tool-importReviews") return null
-                    if (part.state === "output-available") return <ImportSummary key={part.toolCallId} result={part.output as ImportResult} />
-                    if (part.state === "output-error") return <p key={part.toolCallId} role="alert" className="mt-2 text-xs text-red-300">{part.errorText}</p>
-                    return null
+                    if (!isToolUIPart(part)) return null
+                    return (
+                      <div key={part.toolCallId}>
+                        <ToolActivity part={part} />
+                        {getToolName(part) === "importReviews" && part.state === "output-available" && (
+                          <ImportSummary result={part.output as ImportResult} />
+                        )}
+                      </div>
+                    )
                   })}
                 </article>
               )

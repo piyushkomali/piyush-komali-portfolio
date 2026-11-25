@@ -3,6 +3,7 @@ import { http, HttpResponse } from "msw/http"
 import { setupServer } from "msw/node"
 import { makeSessionCookie } from "@/lib/auth"
 
+import { onRequest as chat } from "@/functions/api/chat"
 import { handleReviewsRequest } from "@/functions/api/reviews"
 import { createReviewRepository } from "@/lib/db"
 import { onRequest as protectAdmin } from "@/functions/admin/[[path]]"
@@ -109,4 +110,52 @@ describe("admin static route protection", () => {
     } as Parameters<typeof protectAdmin>[0])
     expect(await response.text()).toBe("admin")
   })
+})
+
+
+it("runs one lookup and one delete tool per title in a single admin chat turn", async () => {
+  const saved = new Map([
+    ["moneyball", ["1"]],
+    ["se7en", ["2"]],
+    ["themachinist", ["3", "4"]],
+  ])
+  const deleted: string[] = []
+  const fields = ["id", "title", "year", "watched_on", "letterboxd_url"]
+    .map((name) => ({ name, dataTypeID: 25 }))
+
+  server.use(http.post(databaseEndpoint, async ({ request }) => {
+    const { query, params } = await request.json() as { query: string; params: string[] }
+    if (query.includes("DELETE FROM reviews")) {
+      deleted.push(params[0])
+      return HttpResponse.json({ fields: fields.slice(0, 1), rows: [[params[0]]] })
+    }
+    const keys = params[0]
+    const entry = [...saved].find(([key]) => keys.includes(`"${key}"`))
+    return HttpResponse.json({
+      fields,
+      rows: entry?.[1].map((id, index) => [id, entry[0], null, `2026-08-0${index + 1}`, null]) ?? [],
+    })
+  }))
+
+  const session = await makeSessionCookie(env.ADMIN_SESSION_SECRET)
+  const response = await chat({
+    env: { ...env, DATABASE_URL: databaseUrl },
+    request: new Request("https://example.com/api/chat", {
+      method: "POST",
+      headers: { Cookie: `pk_admin=${session}` },
+      body: JSON.stringify({ messages: [{
+        id: "multi-delete",
+        role: "user",
+        parts: [{ type: "text", text: "delete moneyball, seven, the machinist and tenet" }],
+      }] }),
+    }),
+  } as Parameters<typeof chat>[0])
+
+  const chunks = (await response.text()).split("\n")
+    .flatMap((line) => line.startsWith("data: {") ? [JSON.parse(line.slice(6))] : [])
+  expect(chunks.filter((chunk) => chunk.type === "tool-input-available").map((chunk) => chunk.toolName))
+    .toEqual(["listReviews", "deleteReview", "deleteReview", "deleteReview", "deleteReview"])
+  expect(chunks.filter((chunk) => chunk.type === "tool-output-available").slice(1).map((chunk) => chunk.output.status))
+    .toEqual(["deleted", "deleted", "ambiguous", "absent"])
+  expect(deleted).toEqual(["1", "2"])
 })
