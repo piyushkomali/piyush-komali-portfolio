@@ -13,7 +13,21 @@ export type TmdbMovie = {
   overview: string | null
 }
 
+function matchableTitle(title: string): string {
+  return title.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")
+}
+
+const TMDB_API = "https://api.themoviedb.org/3"
 const IMG_BASE = "https://image.tmdb.org/t/p/w300"
+
+async function hasReleaseInYear(key: string, id: number, year: number): Promise<boolean> {
+  const res = await fetch(`${TMDB_API}/movie/${id}/release_dates?${new URLSearchParams({ api_key: key })}`)
+  if (!res.ok) return false
+  const data = await res.json() as { results?: { release_dates: { release_date: string }[] }[] }
+  return data.results?.some((region) =>
+    region.release_dates.some((release) => release.release_date.startsWith(`${year}-`)),
+  ) ?? false
+}
 
 export async function searchMovie(
   key: string | undefined,
@@ -34,21 +48,38 @@ export async function searchMovie(
   try {
     // This helper runs in a Cloudflare Pages Function, not the Next.js server
     // runtime. Avoid Next-only fetch options such as `next.revalidate` here.
-    const res = await fetch(`https://api.themoviedb.org/3/search/movie?${params.toString()}`)
+    const res = await fetch(`${TMDB_API}/search/movie?${params}`)
     if (!res.ok) return null
     const data = (await res.json()) as {
       results?: Array<{
         id: number
         title: string
+        original_title?: string
+        popularity?: number
         release_date?: string
         poster_path?: string | null
         overview?: string
       }>
     }
-    const hit = data.results?.[0]
+    const title = matchableTitle(query)
+    const matches = (data.results ?? []).filter((movie) => {
+      const releaseYear = Number(movie.release_date?.slice(0, 4))
+      return title &&
+        Number.isInteger(movie.id) && movie.id > 0 && movie.id <= 2_147_483_647 &&
+        (!year || Math.abs(releaseYear - year) <= 1) &&
+        [movie.title, movie.original_title].some((name) => name && matchableTitle(name) === title)
+    })
+    matches.sort((a, b) => (b.popularity ?? 0) - (a.popularity ?? 0))
+    const [hit, next] = matches
     if (!hit) return null
 
+    // Same-title results are common. Only resolve them automatically when one clearly leads.
+    const popularity = hit.popularity ?? 0
+    if (next && popularity <= Math.max(1, (next.popularity ?? 0) * 4)) return null
+
     const releaseYear = hit.release_date ? Number(hit.release_date.slice(0, 4)) : null
+    // Letterboxd can use a festival premiere year while TMDb shows a later wide release.
+    if (year && releaseYear !== year && !(await hasReleaseInYear(key, hit.id, year))) return null
 
     return {
       id: hit.id,

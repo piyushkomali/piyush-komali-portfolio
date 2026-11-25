@@ -2,8 +2,9 @@
 
 import { useEffect, useState, useCallback, useRef } from "react"
 import { useChat } from "@ai-sdk/react"
-import { DefaultChatTransport } from "ai"
-import type { UIMessage } from "ai"
+import { DefaultChatTransport, isToolUIPart } from "ai"
+import { looksLikeHtml } from "@/lib/letterboxd"
+import type { AdminChatMessage, ImportResult } from "@/functions/api/chat"
 
 type ReviewRow = {
   id: string
@@ -21,7 +22,7 @@ type ReviewRow = {
   created_at: string
 }
 
-function messageText(m: UIMessage): string {
+function messageText(m: AdminChatMessage): string {
   // Concatenate all text parts. Tool call / tool result parts are rendered separately.
   return m.parts
     .filter((p): p is Extract<typeof p, { type: "text" }> => p.type === "text")
@@ -29,29 +30,60 @@ function messageText(m: UIMessage): string {
     .join("")
 }
 
-function toolPartsOf(m: UIMessage) {
-  return m.parts.filter((p) => p.type.startsWith("tool-"))
+function ImportSummary({ result }: { result: ImportResult }) {
+  if ("error" in result) {
+    return <p role="alert" className="mt-2 rounded-md bg-red-950/50 p-3 text-sm text-red-200">{result.error}</p>
+  }
+
+  const groups = [
+    { label: "Imported", entries: result.created },
+    { label: "Skipped as duplicate", entries: result.duplicates },
+    { label: "No TMDb match", entries: result.failed },
+  ]
+
+  return (
+    <div className="mt-2 space-y-2 rounded-lg border border-white/10 bg-white/5 p-3">
+      <output className="block text-sm font-medium">
+        {result.created.length} imported · {result.duplicates.length} skipped · {result.failed.length} failed
+      </output>
+      {groups.filter(({ entries }) => entries.length > 0).map(({ label, entries }) => (
+        <details key={label} open={label === "No TMDb match"}>
+          <summary className="cursor-pointer text-xs text-white/75">{label} ({entries.length})</summary>
+          <ul className="mt-1 max-h-40 space-y-1 overflow-auto pl-4">
+            {entries.map(({ title, letterboxd_url }, index) => (
+              <li key={`${letterboxd_url}:${index}`} className="text-xs">
+                <a href={letterboxd_url} target="_blank" rel="noreferrer" className="break-words underline decoration-white/30">
+                  {title} <span className="text-white/60">{new URL(letterboxd_url).pathname}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+      {result.failed.length > 0 && (
+        <p className="text-xs text-white/65">Check the film title and year, then paste the failed reviews again.</p>
+      )}
+    </div>
+  )
 }
 
-function latestSuccessfulReviewMutationKey(messages: UIMessage[]): string | null {
+function latestSuccessfulReviewMutationKey(messages: AdminChatMessage[]): string | null {
   for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex--) {
     const message = messages[messageIndex]
 
     for (let partIndex = message.parts.length - 1; partIndex >= 0; partIndex--) {
       const part = message.parts[partIndex]
-      const isReviewMutation =
-        part.type === "tool-importReviews" || part.type === "tool-deleteReview"
-
-      if (!isReviewMutation || !("state" in part) || part.state !== "output-available") {
-        continue
+      if (part.type === "data-review-import" && !("error" in part.data) && part.data.created.length > 0) {
+        return `${message.id}:${partIndex}`
       }
-
-      const toolCallId =
-        "toolCallId" in part && typeof part.toolCallId === "string"
-          ? part.toolCallId
-          : `${message.id}:${partIndex}`
-
-      return `${part.type}:${toolCallId}`
+      if (!isToolUIPart(part) || part.state !== "output-available") continue
+      if (part.type === "tool-deleteReview" && (part.output as { ok?: boolean })?.ok) {
+        return part.toolCallId
+      }
+      if (part.type === "tool-importReviews") {
+        const result = part.output as ImportResult
+        if (result && !("error" in result) && result.created.length > 0) return part.toolCallId
+      }
     }
   }
 
@@ -59,9 +91,18 @@ function latestSuccessfulReviewMutationKey(messages: UIMessage[]): string | null
 }
 
 export function AdminDashboard() {
-  const { messages, sendMessage, status, error, setMessages } = useChat({
+  const { messages, sendMessage, status, error, regenerate, setMessages, clearError } = useChat<AdminChatMessage>({
     transport: new DefaultChatTransport({ api: "/api/chat" }),
   })
+  const busy = status === "submitted" || status === "streaming"
+  const transcript = useRef<HTMLDivElement>(null)
+  const followChat = useRef(true)
+  const [mobilePanel, setMobilePanel] = useState<"chat" | "reviews">("chat")
+
+  useEffect(() => {
+    const scroll = transcript.current
+    if (scroll && followChat.current) scroll.scrollTop = scroll.scrollHeight
+  }, [messages, status, mobilePanel])
 
   const [input, setInput] = useState("")
   const [reviews, setReviews] = useState<ReviewRow[]>([])
@@ -109,7 +150,8 @@ export function AdminDashboard() {
 
   async function onSend(e: React.FormEvent) {
     e.preventDefault()
-    if (!input.trim() || status === "streaming" || status === "submitted") return
+    if (!input.trim() || busy) return
+    followChat.current = true
     const text = input
     setInput("")
     await sendMessage({ text })
@@ -129,12 +171,12 @@ export function AdminDashboard() {
   }
 
   return (
-    <main className="min-h-screen bg-black text-white">
-      <header className="border-b border-white/10 px-4 py-3 flex items-center justify-between">
+    <main className="flex h-dvh min-h-0 flex-col overflow-hidden bg-black text-white">
+      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-white/10 px-4 py-3">
         <div>
           <h1 className="text-sm font-semibold tracking-tight">Reviews CMS</h1>
           <p className="text-[11px] text-white/50">
-            Paste Letterboxd reviews in the chat. The AI will parse, look up posters, and save.
+            Import Letterboxd reviews and manage your saved list.
           </p>
         </div>
         <button
@@ -145,63 +187,87 @@ export function AdminDashboard() {
         </button>
       </header>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-0 min-h-[calc(100vh-49px)]">
-        {/* Chat panel */}
-        <section className="border-b lg:border-b-0 lg:border-r border-white/10 flex flex-col">
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <nav aria-label="Reviews CMS panels" className="flex shrink-0 gap-4 border-b border-white/10 px-4 py-2 lg:hidden">
+        <button type="button" aria-pressed={mobilePanel === "chat"} onClick={() => setMobilePanel("chat")}
+          className="text-sm text-white/60 aria-pressed:font-semibold aria-pressed:text-white">
+          Import chat
+        </button>
+        <button type="button" aria-pressed={mobilePanel === "reviews"} onClick={() => setMobilePanel("reviews")}
+          className="text-sm text-white/60 aria-pressed:font-semibold aria-pressed:text-white">
+          Saved reviews
+        </button>
+      </nav>
+
+      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-2">
+        <section aria-label="Import chat" className={`${mobilePanel === "chat" ? "flex" : "hidden"} min-h-0 min-w-0 flex-col border-white/10 lg:flex lg:border-r`}>
+          <div
+            ref={transcript}
+            aria-label="Chat history"
+            className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4"
+            onScroll={(e) => {
+              const { scrollHeight, clientHeight, scrollTop } = e.currentTarget
+              followChat.current = scrollHeight - clientHeight - scrollTop < 48
+            }}
+          >
             {messages.length === 0 && (
-              <div className="text-xs text-white/40 space-y-2">
-                <p>Paste one or more Letterboxd reviews here. For example:</p>
-                <pre className="whitespace-pre-wrap font-mono bg-white/5 border border-white/10 rounded p-3 text-[11px] leading-relaxed">
-{`Dune: Part Two (2024) ★★★★½
-Watched 02 Mar 2024
-Villeneuve delivers a masterclass in world-building. The sandworm riding sequence alone justifies the price of admission.`}
-                </pre>
-              </div>
+              <p className="text-sm text-white/65">
+                Paste the HTML for one or more Letterboxd reviews. Include the link for each review.
+              </p>
             )}
 
-            {messages.map((m) => (
-              <div key={m.id} className="text-sm">
-                <div className="text-[10px] uppercase tracking-wider text-white/40 mb-1">
-                  {m.role === "user" ? "You" : "Assistant"}
-                </div>
-                <div className="whitespace-pre-wrap leading-relaxed">
-                  {messageText(m)}
-                </div>
-                {toolPartsOf(m).map((p, idx) => {
-                  const toolName = p.type.replace(/^tool-/, "")
-                  // @ts-expect-error narrow at runtime
-                  const state: string = p.state
-                  return (
-                    <div
-                      key={idx}
-                      className="mt-2 text-[11px] font-mono bg-white/5 border border-white/10 rounded px-2 py-1 text-white/70"
-                    >
-                      <span className="text-white/50">tool</span> {toolName}{" "}
-                      <span className="text-white/40">[{state}]</span>
-                    </div>
-                  )
-                })}
-              </div>
-            ))}
+            {messages.map((message) => {
+              const text = messageText(message)
+              const isLargePaste = message.role === "user" && text.length > 500
+              return (
+                <article key={message.id} className={message.role === "user" ? "rounded-lg bg-white/5 p-3 text-sm" : "text-sm"}>
+                  <div className="mb-1 text-[11px] font-medium text-white/60">
+                    {message.role === "user" ? "You" : "Assistant"}
+                  </div>
+                  {isLargePaste ? (
+                    <details>
+                      <summary className="cursor-pointer font-medium">
+                        {looksLikeHtml(text) ? "Pasted HTML" : "Long message"} · {text.length.toLocaleString()} characters
+                      </summary>
+                      <pre className="mt-2 max-h-44 overflow-auto whitespace-pre-wrap break-all rounded bg-black/40 p-2 text-xs">{text}</pre>
+                    </details>
+                  ) : text && (
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">{text}</div>
+                  )}
+                  {message.parts.map((part, index) => {
+                    if (part.type === "data-review-import") return <ImportSummary key={index} result={part.data} />
+                    if (!isToolUIPart(part) || part.type !== "tool-importReviews") return null
+                    if (part.state === "output-available") return <ImportSummary key={part.toolCallId} result={part.output as ImportResult} />
+                    if (part.state === "output-error") return <p key={part.toolCallId} role="alert" className="mt-2 text-xs text-red-300">{part.errorText}</p>
+                    return null
+                  })}
+                </article>
+              )
+            })}
 
+            {busy && (
+              <output className="block text-xs text-white/65">
+                {status === "submitted" ? "Sending…" : "Processing…"}
+              </output>
+            )}
             {error && (
-              <div className="text-xs text-red-400 border border-red-500/30 rounded p-2">
-                {error.message}
+              <div role="alert" className="rounded border border-red-500/30 p-3 text-xs text-red-300">
+                {error.message}{" "}
+                <button type="button" onClick={() => regenerate()} className="font-medium underline">Retry</button>
               </div>
             )}
           </div>
 
           <form
             onSubmit={onSend}
-            className="border-t border-white/10 p-3 flex gap-2 items-end"
+            className="flex shrink-0 items-end gap-2 border-t border-white/10 p-3"
           >
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Paste a Letterboxd review…"
+              aria-label="Message or Letterboxd HTML"
+              placeholder="Paste Letterboxd HTML or type a message…"
               rows={3}
-              className="flex-1 resize-none rounded-md bg-white/5 border border-white/10 px-3 py-2 text-sm outline-none focus:border-white/30 font-mono"
+              className="min-w-0 flex-1 resize-none rounded-md bg-white/5 border border-white/10 px-3 py-2 text-sm outline-none focus:border-white/30 font-mono"
               onKeyDown={(e) => {
                 if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return
                 e.preventDefault()
@@ -211,16 +277,18 @@ Villeneuve delivers a masterclass in world-building. The sandworm riding sequenc
             <div className="flex flex-col gap-2">
               <button
                 type="submit"
-                disabled={
-                  !input.trim() || status === "streaming" || status === "submitted"
-                }
+                disabled={!input.trim() || busy}
                 className="rounded-md bg-white text-black text-sm font-medium px-3 py-2 disabled:opacity-40"
               >
-                {status === "streaming" || status === "submitted" ? "…" : "Send"}
+                {busy ? "Sending…" : "Send"}
               </button>
               <button
                 type="button"
-                onClick={() => setMessages([])}
+                disabled={busy}
+                onClick={() => {
+                  clearError()
+                  setMessages([])
+                }}
                 className="rounded-md border border-white/15 text-xs text-white/60 px-2 py-1 hover:text-white"
               >
                 Clear
@@ -230,8 +298,8 @@ Villeneuve delivers a masterclass in world-building. The sandworm riding sequenc
         </section>
 
         {/* Reviews list panel */}
-        <section className="flex flex-col">
-          <div className="border-b border-white/10 px-4 py-2 flex items-center justify-between">
+        <section className={`${mobilePanel === "reviews" ? "flex" : "hidden"} min-h-0 min-w-0 flex-col lg:flex`}>
+          <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-2">
             <h2 className="text-xs font-medium tracking-wider uppercase text-white/60">
               Saved Reviews
             </h2>
@@ -243,7 +311,7 @@ Villeneuve delivers a masterclass in world-building. The sandworm riding sequenc
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
             {reviewsLoading && (
               <p className="text-xs text-white/40">Loading…</p>
             )}
@@ -288,9 +356,15 @@ Villeneuve delivers a masterclass in world-building. The sandworm riding sequenc
                       {r.rewatch && " · rewatch"}
                     </div>
                     {r.review && (
-                      <p className="text-[12px] text-white/70 mt-1 line-clamp-2">
-                        {r.review}
-                      </p>
+                      <details className="mt-1 text-xs text-white/75">
+                        <summary className="cursor-pointer truncate">{r.review}</summary>
+                        <p className="mt-1 whitespace-pre-wrap break-words">{r.review}</p>
+                      </details>
+                    )}
+                    {r.letterboxd_url && (
+                      <a href={r.letterboxd_url} target="_blank" rel="noreferrer" className="text-xs text-white/65 underline">
+                        Letterboxd review
+                      </a>
                     )}
                   </div>
                   <button
