@@ -30,6 +30,23 @@ integration("Neon review writes", () => {
     expect(duplicate.duplicateIndexes).toEqual([0])
   })
 
+  it("finds all same-title reviews and can select one by watch date", async () => {
+    const token = randomUUID()
+    const title = `Test Film: ${token}`
+    const firstDate = "2026-08-29"
+    const secondDate = "2026-09-01"
+    const { created } = await reviewRepository!.createReviews([
+      { title, rating: 4, year: 2026, watched_on: firstDate },
+      { title, rating: 3, year: 2026, watched_on: secondDate },
+    ])
+    createdIds.push(...created.map((review) => review.id))
+    const titleWithoutPunctuation = `Test Film ${token}`
+    const candidates = await reviewRepository!.findReviewCandidates(titleWithoutPunctuation)
+    expect(candidates.map((review) => review.id)).toEqual([created[1].id, created[0].id])
+    const selected = await reviewRepository!.findReviewCandidates(titleWithoutPunctuation, 2026, firstDate)
+    expect(selected.map((review) => review.id)).toEqual([created[0].id])
+  })
+
   it("allows multiple rows without Letterboxd URLs", async () => {
     const rows = await reviewRepository!.createReviews([
       { title: randomUUID(), rating: 3, watched_on: "2026-08-29" },
