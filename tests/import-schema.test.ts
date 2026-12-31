@@ -9,7 +9,7 @@ const review = (title: string) => ({
   review: "",
   watched_on: "2026-08-29",
   tags: [],
-  letterboxd_url: null,
+  letterboxd_url: "https://letterboxd.com/test/film/example/",
 })
 
 describe("review import validation", () => {
