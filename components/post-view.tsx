@@ -173,12 +173,12 @@ export function PostView({
         </div>
         {toc.length > 0 && (
           <details className="rounded-md border border-white/10 bg-white/[0.02]">
-            <summary className="cursor-pointer list-none px-3 py-2 text-xs text-gray-400 hover:text-gray-200 select-none">
-              contents
+            <summary className="flex min-h-11 cursor-pointer list-none select-none items-center rounded-md px-3 py-2 text-sm font-normal text-gray-400 transition-colors hover:text-gray-200 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-current [&::-webkit-details-marker]:hidden">
+              Content
             </summary>
-            <div className="px-3 pb-3 pt-1">
+            <nav aria-label="Table of contents" className="mx-3 border-t border-white/10 py-3">
               <TocList toc={toc} activeId={activeId} />
-            </div>
+            </nav>
           </details>
         )}
       </div>
