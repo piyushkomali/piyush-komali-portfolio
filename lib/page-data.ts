@@ -41,7 +41,7 @@ function warmImage(src: string | null, poster = false) {
 }
 
 export const musicResource = createBrowserResource<MusicData>({
-  key: "portfolio-music-v1", freshness: 30_000, retention: 15 * 60_000,
+  key: "portfolio-music-v2", freshness: 30_000, retention: 15 * 60_000,
   load: () => load("/api/now-playing", musicSchema, "no-cache", "X-Music-Fetched-At"),
   validate: (data): data is MusicData => musicSchema.safeParse(data).success,
   warm: (data) => {

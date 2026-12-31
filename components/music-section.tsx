@@ -108,7 +108,7 @@ function SectionHeading({
 /* Hero: Now Playing / Last Played                                       */
 /* --------------------------------------------------------------------- */
 
-function NowPlayingHero({ track }: { track: Track | null }) {
+function NowPlayingHero({ track, profileUrl }: { track: Track | null; profileUrl: string }) {
   if (!track) {
     return (
       <div className="rounded-[4px] border border-[#2a2a2a] bg-[#111111] p-5 sm:p-6">
@@ -119,7 +119,7 @@ function NowPlayingHero({ track }: { track: Track | null }) {
               Nothing scrobbled yet
             </span>
             <p className="text-[13px] text-[#666] mt-1">
-              Once I play something on Spotify, it&apos;ll show up here.
+              New listens will show up here.
             </p>
           </div>
         </div>
@@ -131,7 +131,7 @@ function NowPlayingHero({ track }: { track: Track | null }) {
 
   return (
     <a
-      href={track.url ?? "https://www.last.fm/user/piyushk12"}
+      href={track.url ?? profileUrl}
       target="_blank"
       rel="noopener noreferrer"
       className="group block rounded-[4px] border border-[#2a2a2a] hover:border-[#444444] bg-[#111111] transition-all duration-200 overflow-hidden"
@@ -216,7 +216,7 @@ function NowPlayingHero({ track }: { track: Track | null }) {
 /* Recent tracks                                                         */
 /* --------------------------------------------------------------------- */
 
-function RecentTracksList({ tracks }: { tracks: Track[] }) {
+function RecentTracksList({ tracks, profileUrl }: { tracks: Track[]; profileUrl: string }) {
   if (tracks.length === 0) {
     return (
       <p className="text-sm text-[color:var(--muted-foreground)]">
@@ -230,7 +230,7 @@ function RecentTracksList({ tracks }: { tracks: Track[] }) {
       {tracks.map((t, i) => (
         <li key={`${t.name}-${t.artist}-${i}`}>
           <a
-            href={t.url ?? "#"}
+            href={t.url ?? profileUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="group flex items-center gap-3 rounded-[3px] px-2 py-2 -mx-2 hover:bg-[#151515] transition-colors duration-150"
@@ -274,11 +274,11 @@ function RecentTracksList({ tracks }: { tracks: Track[] }) {
 /* Top Artists                                                           */
 /* --------------------------------------------------------------------- */
 
-function TopArtistsList({ artists }: { artists: Artist[] }) {
+function TopArtistsList({ artists, statsUrl }: { artists: Artist[]; statsUrl: string }) {
   if (artists.length === 0) {
     return (
       <p className="text-sm text-[color:var(--muted-foreground)]">
-        Not enough listening data yet.
+        No artist rankings from ListenBrainz yet.
       </p>
     )
   }
@@ -292,7 +292,7 @@ function TopArtistsList({ artists }: { artists: Artist[] }) {
         return (
           <li key={a.name}>
             <a
-              href={a.url ?? "#"}
+              href={a.url ?? statsUrl}
               aria-labelledby={`top-artist-${i}`}
               target="_blank"
               rel="noopener noreferrer"
@@ -327,11 +327,11 @@ function TopArtistsList({ artists }: { artists: Artist[] }) {
 /* Top Albums grid                                                        */
 /* --------------------------------------------------------------------- */
 
-function TopAlbumsGrid({ albums }: { albums: Album[] }) {
+function TopAlbumsGrid({ albums, statsUrl }: { albums: Album[]; statsUrl: string }) {
   if (albums.length === 0) {
     return (
       <p className="text-sm text-[color:var(--muted-foreground)]">
-        No top albums yet.
+        No album rankings from ListenBrainz yet.
       </p>
     )
   }
@@ -341,7 +341,7 @@ function TopAlbumsGrid({ albums }: { albums: Album[] }) {
       {albums.map((a) => (
         <a
           key={`${a.name}-${a.artist}`}
-          href={a.url ?? "#"}
+          href={a.url ?? statsUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="group block"
@@ -390,6 +390,7 @@ function Skeleton() {
 export function MusicSection() {
   const { data, error, stale } = usePageData(musicResource, 30_000)
   const loading = !data && !error
+  const profileUrl = data ? `https://listenbrainz.org/user/${encodeURIComponent(data.username)}/` : ""
   const currentTrack = data?.nowPlaying ?? data?.lastTrack ?? null
   const heroTrack = currentTrack && (stale || error) ? { ...currentTrack, isPlaying: false } : currentTrack
   const recentTracks = data?.recentTracks.slice(data.nowPlaying ? 1 : 0, data.nowPlaying ? 8 : 7)
@@ -403,7 +404,7 @@ export function MusicSection() {
           <Skeleton />
         ) : error && !data ? (
           <div className="rounded-[4px] border border-[#2a2a2a] bg-[#111111] p-5 text-center">
-            <p className="text-[13px] text-[#888]">lastfm is quiet right now</p>
+            <p className="text-[13px] text-[#888]">ListenBrainz is quiet right now.</p>
             <p className="text-[11px] text-[#555] mt-1">
               Try refreshing in a moment.
             </p>
@@ -411,26 +412,26 @@ export function MusicSection() {
         ) : data ? (
           <div className="space-y-10">
             {/* Hero */}
-            <NowPlayingHero track={heroTrack} />
+            <NowPlayingHero track={heroTrack} profileUrl={profileUrl} />
 
             {/* Top albums */}
             <div>
-              <SectionHeading right="last 30 days">Top Albums</SectionHeading>
-              <TopAlbumsGrid albums={data.topAlbums} />
+              <SectionHeading right="last month">Top Albums</SectionHeading>
+              <TopAlbumsGrid albums={data.topAlbums} statsUrl={`${profileUrl}stats/`} />
             </div>
 
             {/* Recent tracks */}
             <div>
-              <SectionHeading right={`${data.recentTracks.length} tracks`}>
+              <SectionHeading right={`${recentTracks.length} tracks`}>
                 Recently Played
               </SectionHeading>
-              <RecentTracksList tracks={recentTracks} />
+              <RecentTracksList tracks={recentTracks} profileUrl={profileUrl} />
             </div>
 
             {/* Top artists */}
             <div>
-              <SectionHeading right="last 30 days">Top Artists</SectionHeading>
-              <TopArtistsList artists={data.topArtists} />
+              <SectionHeading right="last month">Top Artists</SectionHeading>
+              <TopArtistsList artists={data.topArtists} statsUrl={`${profileUrl}stats/`} />
             </div>
 
           </div>

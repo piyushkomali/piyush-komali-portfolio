@@ -4,7 +4,7 @@ export interface Env {
   ADMIN_PASSWORD: string
   ADMIN_SESSION_SECRET?: string
   TMDB_API_KEY?: string
-  LASTFM_API_KEY?: string
+  LISTENBRAINZ_USERNAME?: string
 }
 
 export type AppPagesFunction<Params extends string = any> = PagesFunction<Env, Params>

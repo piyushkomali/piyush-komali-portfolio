@@ -4,7 +4,8 @@
   "pages_build_output_dir": "./out",
   "vars": {
     "BUN_VERSION": "1.4.2",
-    "SKIP_DEPENDENCY_INSTALL": "1"
+    "SKIP_DEPENDENCY_INSTALL": "1",
+    "LISTENBRAINZ_USERNAME": "piyushkomali"
   },
   "compatibility_date": "2026-09-14",
   "compatibility_flags": ["nodejs_compat"],
