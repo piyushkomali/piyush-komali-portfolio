@@ -278,7 +278,7 @@ function TopArtistsList({ artists, statsUrl }: { artists: Artist[]; statsUrl: st
   if (artists.length === 0) {
     return (
       <p className="text-sm text-[color:var(--muted-foreground)]">
-        Not enough listening data yet.
+        No artist rankings from ListenBrainz yet.
       </p>
     )
   }
@@ -331,7 +331,7 @@ function TopAlbumsGrid({ albums, statsUrl }: { albums: Album[]; statsUrl: string
   if (albums.length === 0) {
     return (
       <p className="text-sm text-[color:var(--muted-foreground)]">
-        No top albums yet.
+        No album rankings from ListenBrainz yet.
       </p>
     )
   }
@@ -404,7 +404,7 @@ export function MusicSection() {
           <Skeleton />
         ) : error && !data ? (
           <div className="rounded-[4px] border border-[#2a2a2a] bg-[#111111] p-5 text-center">
-            <p className="text-[13px] text-[#888]">Listening activity is temporarily unavailable.</p>
+            <p className="text-[13px] text-[#888]">ListenBrainz is quiet right now.</p>
             <p className="text-[11px] text-[#555] mt-1">
               Try refreshing in a moment.
             </p>

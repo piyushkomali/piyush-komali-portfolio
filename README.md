@@ -81,29 +81,21 @@ bun run build
 bun run cf-typegen
 ```
 
-## Music setup and migration
+## Music setup
 
 1. Create a [MusicBrainz account](https://musicbrainz.org/register), then sign
    in to [ListenBrainz](https://listenbrainz.org/). Use the profile's username
    for `LISTENBRAINZ_USERNAME`. The portfolio reads public ListenBrainz data,
    so its Pages Function needs only the username.
-2. In [Connect music services](https://listenbrainz.org/settings/music-services/details/),
-   connect Last.fm and select all history for the `piyushk12` import. If Last.fm
-   hides recent listening information, the importer needs access to that
-   history. Check your ListenBrainz profile for both recent and older listens
-   before disconnecting Last.fm. If the connector cannot retrieve your
-   history, use a Last.fm data export and convert its timestamps, track names,
-   artist names, and optional album names to the
-   [ListenBrainz import format](https://listenbrainz.readthedocs.io/en/latest/users/json.html).
-3. Connect Spotify for future listening or choose a compatible scrobbler from
+2. [Connect Spotify](https://listenbrainz.org/settings/music-services/details/)
+   or choose a compatible scrobbler from
    [ListenBrainz's client list](https://listenbrainz.org/add-data/). Use one
    source per player to avoid double-counting. Play a track and confirm it
    shows up as playing now, then in completed listens when the service syncs.
-4. Set the username in `wrangler.jsonc` and deploy. Check `/api/now-playing` for the
+3. Set the username in `wrangler.jsonc` and deploy. Check `/api/now-playing` for the
    expected username and data, then open `/music` and follow a track link.
-   The rankings are for the previous calendar month. ListenBrainz computes
-   them separately and they may take time to appear after importing history.
-   Retire the legacy Last.fm binding after verifying the site uses ListenBrainz.
+   ListenBrainz calculates rankings for the previous calendar month on a
+   separate schedule, so recent listens may appear before rankings.
 
 ### Music outage backup
 
