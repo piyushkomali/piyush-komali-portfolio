@@ -6,6 +6,7 @@ export interface MusicSnapshotRepository {
 }
 
 export async function loadMusicDashboard(
+  username: string,
   load: () => Promise<MusicDashboard>,
   snapshots: MusicSnapshotRepository,
   runInBackground: (promise: Promise<unknown>) => void,
@@ -16,7 +17,7 @@ export async function loadMusicDashboard(
     runInBackground(snapshots.write(data).catch(() => { console.error("music_snapshot_write_failed") }))
     return data
   } catch {
-    const saved = await snapshots.read("piyushk12")
+    const saved = await snapshots.read(username)
     if (!saved) throw new Error("No music snapshot available")
     // Keep the saved timestamp, but turn off live playback.
     return {

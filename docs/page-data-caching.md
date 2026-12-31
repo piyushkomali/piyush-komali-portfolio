@@ -16,7 +16,7 @@ package or infrastructure binding.
 
 | Data | Client freshness | Session snapshot retention | Refresh |
 | --- | --- | --- | --- |
-| Music dashboard | 30 seconds from the Last.fm recent-track fetch | 15 minutes | Every 30 seconds while music is mounted and visible; stale mount/focus/resume |
+| Music dashboard | 30 seconds from the ListenBrainz dashboard fetch | 15 minutes | Every 30 seconds while music is mounted and visible; stale mount/focus/resume |
 | Reviews | 5 minutes | 24 hours | Stale mount/focus/resume; no polling |
 
 Fresh snapshots suppress navigation requests. Stale snapshots display immediately
@@ -34,25 +34,17 @@ a slow previous response must not cause every other 30-second tick to be skipped
 Concurrent requests still share one promise. Leaving the music page removes its
 polling interval. Hidden pages skip requests and refresh stale data on resume.
 
-The public music URL is stable, without a timestamp query parameter. The Pages
-Function uses a named Cloudflare Cache API cache for Last.fm payloads:
+The Pages Function requests ListenBrainz's playing-now, recent listens, and
+monthly artist and album rankings in parallel. Upstream requests time out after
+eight seconds and client requests after 15 seconds. A 204 from either
+statistics endpoint represents uncalculated statistics. Other upstream errors
+or malformed payloads trigger the full Neon backup for the configured account
+with the original timestamp and live playback disabled.
 
-- Recent tracks: 15 seconds; the original fetch timestamp reaches the browser.
-- Top artists/albums: 10 minutes each.
-- The unused user-info request is removed.
-- Only successful payloads are cached; upstream HTTP errors and Last.fm JSON errors
-  fail the request rather than replacing successful data with empty arrays.
-- Upstream requests time out after eight seconds; client requests after 15 seconds.
-- Cache writes use `context.waitUntil`; cache failures fall back to live requests.
-- Cache keys include deployment origin, schema version, username, and method, and
-  never include API credentials. Public responses require browser revalidation;
-  browser freshness is controlled by the shared resource.
-
-Cloudflare Cache API entries are local to each data center, may be evicted, and do
-not collapse simultaneous cold requests. Cloudflare Access-protected previews
-may not support Cache API operations. Browser caching still works there. No
-always-running server, database change, or new Cloudflare binding is required.
-See [Cloudflare Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/).
+The public music URL is stable and responses require browser revalidation.
+The shared browser resource controls freshness. The ListenBrainz cutover uses
+the `portfolio-music-v2` session storage key and a provider-specific Neon key
+to prevent the previous provider's cached dashboard from appearing.
 
 The public Reviews function stores successful responses in the Cloudflare
 Cache API for 60 seconds per data center. Cache misses and cache outages fall
@@ -65,8 +57,8 @@ needs a database request. The Reviews placeholder only becomes visible after
 ## Validation
 
 Unit tests cover prefetch/mount deduplication, persistence restoration/expiry,
-blocked storage, failure preservation/retry, force polling, and Last.fm caching
-and upstream failure behavior. Browser checks should cover:
+blocked storage, failure preservation/retry, force polling, and ListenBrainz
+payload mapping and upstream failure behavior. Browser checks should cover:
 
 1. Throttle the network; load home and confirm music/review requests start before
    navigation. Navigate during the request and after it finishes; neither should

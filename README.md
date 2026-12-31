@@ -25,7 +25,7 @@ preview command.
 
 ## Cloudflare Pages setup
 
-- Project name in `wrangler.jsonc`: `piyush-komali-portfolio` (change it if the
+- Project name in `wrangler.jsonc`: `piyushkomali` (change it if the
   existing Pages project uses a different name).
 - Build command: `sh scripts/build-pages.sh`
 - `wrangler.jsonc` sets `BUN_VERSION=1.4.2` for Pages’ initial tool detection
@@ -36,8 +36,9 @@ preview command.
   Pages interprets it as a GitHub release tag and fails before building.
 - Build output directory: `out`
 - Workers AI binding: `AI`
-- Add `DATABASE_URL`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`, `TMDB_API_KEY`,
-  and `LASTFM_API_KEY` as encrypted variables for both preview and production.
+- Add `DATABASE_URL`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`, and `TMDB_API_KEY`
+  as encrypted variables for both preview and production. Set the public
+  `LISTENBRAINZ_USERNAME` in the `vars` section of `wrangler.jsonc`.
 - Redeploy after adding or changing bindings.
 
 Run the Neon migration before the first deployment. Schema changes must be added
@@ -80,22 +81,43 @@ bun run build
 bun run cf-typegen
 ```
 
+## Music setup and migration
+
+1. Create a [MusicBrainz account](https://musicbrainz.org/register), then sign
+   in to [ListenBrainz](https://listenbrainz.org/). Use the profile's username
+   for `LISTENBRAINZ_USERNAME`. The portfolio reads public ListenBrainz data,
+   so its Pages Function needs only the username.
+2. In [Connect music services](https://listenbrainz.org/settings/music-services/details/),
+   connect Last.fm and select all history for the `piyushk12` import. If Last.fm
+   hides recent listening information, the importer needs access to that
+   history. Check your ListenBrainz profile for both recent and older listens
+   before disconnecting Last.fm. If the connector cannot retrieve your
+   history, use a Last.fm data export and convert its timestamps, track names,
+   artist names, and optional album names to the
+   [ListenBrainz import format](https://listenbrainz.readthedocs.io/en/latest/users/json.html).
+3. Connect Spotify for future listening or choose a compatible scrobbler from
+   [ListenBrainz's client list](https://listenbrainz.org/add-data/). Use one
+   source per player to avoid double-counting. Play a track and confirm it
+   shows up as playing now, then in completed listens when the service syncs.
+4. Set the username in `wrangler.jsonc` and deploy. Check `/api/now-playing` for the
+   expected username and data, then open `/music` and follow a track link.
+   The rankings are for the previous calendar month. ListenBrainz computes
+   them separately and they may take time to appear after importing history.
+   Retire the legacy Last.fm binding after verifying the site uses ListenBrainz.
+
 ### Music outage backup
 
-Apply `db/migrations/0002_music_snapshot.sql` with `bun run db:migrate`
-**before deploying** the music backup API. It uses the existing `DATABASE_URL`;
-no new Cloudflare bindings are required. After deployment, request
-`/api/now-playing` while Last.fm is healthy to seed the first backup, then verify
-that `music_snapshots` contains the `piyushk12` row.
+On a fresh database, apply `db/migrations/0002_music_snapshot.sql` with
+`bun run db:migrate` before deploying the music API. After deployment, request
+`/api/now-playing` while ListenBrainz is healthy to seed the first backup,
+then verify the `listenbrainz:<username>` row in `music_snapshots`.
 
-Every successful complete Last.fm suite saves one dashboard in Neon. Concurrent
+Each complete ListenBrainz response saves one dashboard in Neon. Concurrent
 older responses cannot overwrite a newer backup. If any section fails, the API
 returns the entire last successful dashboard without an age cutoff, preserving
-its timestamp and disabling live playback. No stale-data notice appears in the
-music UI. Individual upstream section caches are bypassed so failed suites
-cannot create a backup mixing fresh and cached sections.
+its timestamp and disabling live playback. Upstream sections are fetched
+together, and the backup is scoped to the configured ListenBrainz account.
 
-A first-time browser can use this server backup. Before the first successful
-snapshot exists, or if both Last.fm and the database are unavailable, the API
-still returns an error; it cannot produce music data that was never saved.
+A first-time browser can use this server backup. If ListenBrainz is unavailable
+and no backup can be read, the API returns an error.
 Snapshot write failures are logged and do not prevent live music from loading.

@@ -6,7 +6,7 @@ behavior spec for music and reviews. This document is the follow-up plan, not
 a change to make inside that PR.
 
 Today the site is a Next.js 14 static export (`output: "export"`) on Cloudflare
-Pages. HTML is baked into `out/`. Anything that needs a secret, Neon, Last.fm,
+Pages. HTML is baked into `out/`. Anything that needs a secret, Neon, ListenBrainz,
 or Workers AI lives in `functions/` as Pages Functions. The browser then fetches
 `/api/now-playing` and `/api/reviews`, caches the JSON, and prefetches it from
 the nav shell because the HTML cannot contain it.
@@ -36,11 +36,11 @@ Browser
 One Worker
   app routes + route handlers
   env from cloudflare:workers (AI, secrets)
-  Last.fm Cache API stays next to the music loader
+  Neon music snapshot stays next to the music loader
   Neon stays the reviews database
 ```
 
-`functions/` goes away. `lib/lastfm.ts`, `lib/db.ts`, `lib/auth.ts`, and
+`functions/` goes away. `lib/listenbrainz.ts`, `lib/db.ts`, `lib/auth.ts`, and
 `lib/tmdb.ts` stay, and server code imports them directly.
 
 ## What changes
@@ -75,8 +75,8 @@ same; the wrapper changes from `onRequest(context)` to `export async function GE
 Read bindings with `import { env } from "cloudflare:workers"` inside server
 components and route handlers. `context.env.AI` becomes `env.AI`.
 `context.waitUntil` becomes the Workers execution context available to the
-handler. The named Last.fm cache (`caches.open("portfolio-lastfm-v1")`) can
-stay; it is an upstream cache, not a static-export workaround.
+handler. Keep the Neon-backed music snapshot and pass the ListenBrainz username
+from the runtime environment.
 
 ### Music and reviews
 
@@ -93,8 +93,8 @@ tools if they need it; the page should not depend on it.
 Music still changes while the tab is open. Split it:
 
 1. Server component fetches the dashboard once per request and renders the
-   first track, artists, and albums. Reuse `getLastFmDashboard` and the
-   existing Cache API TTLs (recent tracks ~15s, tops ~10min).
+   first track, artists, and albums. Reuse `getListenBrainzDashboard` and the
+   existing Neon snapshot fallback.
 2. A small client island receives that payload as its initial value and polls
    every 30 seconds while the document is visible. On failure, keep the last
    good payload and clear the live flag when freshness expires. That behavior
@@ -119,8 +119,7 @@ admin UI stay client components. Home, work, and posts do not need this layer.
 ### What stays
 
 - Neon, `db/migrations`, and `scripts/migrate.mjs`
-- Last.fm request shaping, schema version, and “do not cache failed upstream
-  payloads”
+- ListenBrainz request shaping and the last successful dashboard backup
 - Admin password session, review import, and the Workers AI chat route
 - MDX posts via `lib/posts.ts` and `generateStaticParams`
 - Public music URL with no cache-busting query string
@@ -171,7 +170,7 @@ that vinext rejects them.
 - Rewriting the admin chat agent or the review schema
 - Moving Neon to D1
 - Adding SWR, React Query, or a second cache in front of the Worker
-- Changing Last.fm or TMDB product behavior
+- Changing ListenBrainz or TMDB product behavior
 
 The success test is smaller client code, not a new caching design. A direct
 visit to `/reviews` and `/music` should render data before any client fetch,

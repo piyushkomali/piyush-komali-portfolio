@@ -4,7 +4,7 @@ import type { MusicDashboard } from "@/lib/music-schema"
 
 const track = { name: "Saved song", artist: "Artist", album: "Album", image: null, url: null, isPlaying: true, playedAt: null }
 const backup: MusicDashboard = {
-  username: "piyushk12", fetchedAt: 1, nowPlaying: track, lastTrack: null,
+  username: "test-listener", fetchedAt: 1, nowPlaying: track, lastTrack: null,
   recentTracks: [track], topArtists: [{ name: "Artist", playcount: 12, image: null, url: null }],
   topAlbums: [{ name: "Album", artist: "Artist", playcount: 8, image: null, url: null }],
 }
@@ -17,17 +17,17 @@ function repository(initial: MusicDashboard | null) {
   }
   return snapshots
 }
-const unavailable = async (): Promise<MusicDashboard> => { throw new Error("Last.fm unavailable") }
+const unavailable = async (): Promise<MusicDashboard> => { throw new Error("ListenBrainz unavailable") }
 
 describe("complete dashboard backup", () => {
   it("persists a successful full suite and serves it to a new visitor during an outage without expiry", async () => {
     const snapshots = repository(null)
     const work: Promise<unknown>[] = []
-    const live = await loadMusicDashboard(async () => backup, snapshots, (promise) => { work.push(promise) })
+    const live = await loadMusicDashboard(backup.username, async () => backup, snapshots, (promise) => { work.push(promise) })
     await Promise.all(work)
     expect(live.nowPlaying?.isPlaying).toBe(true)
     // This new request has no browser state and the saved timestamp is ancient.
-    const saved = await loadMusicDashboard(unavailable, snapshots, () => {})
+    const saved = await loadMusicDashboard(backup.username, unavailable, snapshots, () => {})
     expect(saved.topAlbums).toEqual(backup.topAlbums)
     expect(saved.topArtists).toEqual(backup.topArtists)
     expect(saved.recentTracks[0].name).toBe("Saved song")
@@ -43,15 +43,15 @@ describe("complete dashboard backup", () => {
       await Promise.all([Promise.resolve({ name: "New song" }), Promise.reject(new Error("Albums failed"))])
       return { ...backup, recentTracks: [], topAlbums: [] }
     }
-    const saved = await loadMusicDashboard(partialSuite, snapshots, () => {})
+    const saved = await loadMusicDashboard(backup.username, partialSuite, snapshots, () => {})
     expect(saved.topAlbums).toEqual(backup.topAlbums)
     expect(saved.recentTracks[0].name).toBe("Saved song")
-    expect(await snapshots.read("piyushk12")).toEqual(backup)
+    expect(await snapshots.read("test-listener")).toEqual(backup)
   })
 
   it("disables live playback even when the backup is less than 30 seconds old", async () => {
     const snapshots = repository({ ...backup, fetchedAt: Date.now() })
-    const saved = await loadMusicDashboard(unavailable, snapshots, () => {})
+    const saved = await loadMusicDashboard(backup.username, unavailable, snapshots, () => {})
     expect(saved.nowPlaying).toBeNull()
     expect(saved.lastTrack?.isPlaying).toBe(false)
     expect(saved.recentTracks[0].isPlaying).toBe(false)
@@ -61,12 +61,12 @@ describe("complete dashboard backup", () => {
     const snapshots = repository(backup)
     const recovered = { ...backup, fetchedAt: Date.now(), topAlbums: [] }
     const work: Promise<unknown>[] = []
-    expect(await loadMusicDashboard(async () => recovered, snapshots, (promise) => { work.push(promise) })).toEqual(recovered)
+    expect(await loadMusicDashboard(backup.username, async () => recovered, snapshots, (promise) => { work.push(promise) })).toEqual(recovered)
     await Promise.all(work)
-    expect(await snapshots.read("piyushk12")).toEqual(recovered)
+    expect(await snapshots.read("test-listener")).toEqual(recovered)
   })
 
   it("fails explicitly when no successful snapshot has ever been saved", async () => {
-    await expect(loadMusicDashboard(unavailable, repository(null), () => {})).rejects.toThrow("No music snapshot")
+    await expect(loadMusicDashboard(backup.username, unavailable, repository(null), () => {})).rejects.toThrow("No music snapshot")
   })
 })
