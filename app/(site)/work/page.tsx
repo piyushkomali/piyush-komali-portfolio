@@ -9,7 +9,7 @@ type Item = {
 
 const experiences: Item[] = [
   {
-    title: "AI Engineer Intern",
+    title: "Software Engineer Intern",
     org: "IBM",
     date: "may – aug 2026",
     bullets: [
